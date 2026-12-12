@@ -107,7 +107,7 @@ export function PurchaseOrderForm({
     if (filled.length === 0) return setError("Add at least one item.");
     setSaving(andApprove ? "approve" : "save");
     try {
-      const { id } = await savePurchaseOrder({
+      const result = await savePurchaseOrder({
         id: initial?.id ?? null,
         orderDate,
         supplierName,
@@ -119,10 +119,17 @@ export function PurchaseOrderForm({
           productId: l.productId,
         })),
       });
-      if (andApprove) await approvePurchaseOrder(id);
-      router.push(`/purchase-orders/${id}`);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save this purchase order.");
+      if (result.error !== undefined) {
+        setError(result.error);
+        setSaving(null);
+        return;
+      }
+      if (andApprove) await approvePurchaseOrder(result.id);
+      router.push(`/purchase-orders/${result.id}`);
+    } catch {
+      // A network drop or a server that couldn't be reached. Nothing on this
+      // screen is lost, so the user can simply try again.
+      setError("Couldn't reach the server, so this may not have saved. Your changes are still here — check your connection and press save again.");
       setSaving(null);
     }
   }

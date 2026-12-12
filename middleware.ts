@@ -34,7 +34,15 @@ export async function middleware(request: NextRequest) {
 
   const isPublicPath = PUBLIC_PATHS.some((path) => request.nextUrl.pathname.startsWith(path));
 
-  if (!user && !isPublicPath) {
+  // A Server Action (a form save) is a POST that expects an action response,
+  // not a page. Redirecting it to /login makes the browser receive the login
+  // page instead, which surfaces as the cryptic "An unexpected response was
+  // received from the server" and loses the save. Let it through: every
+  // action re-checks the session itself (getCurrentProfile / the action's own
+  // check), and the cookie refresh above still applies.
+  const isServerAction = request.headers.has("next-action");
+
+  if (!user && !isPublicPath && !isServerAction) {
     const redirectUrl = request.nextUrl.clone();
     redirectUrl.pathname = "/login";
     return NextResponse.redirect(redirectUrl);

@@ -2284,3 +2284,33 @@ Verified with a rolled-back `DO` block on the live database:
 
 Screens were not screenshotted (wording and button changes only).
 `tsc`, `eslint .` and `npm run build` are clean.
+
+**"An unexpected response was received from the server" on saving a PO (bug
+fix, no phase number).** Reported while saving a 76-line approved PO. The
+save never reached the database: the row still held the previous edit. Vercel
+logs were out of reach (the API token had lost access to the scope).
+Reproduced locally instead.
+
+`middleware.ts` redirected *every* request without a session to `/login`,
+including Server Action POSTs. A form save whose session had lapsed, or
+whose middleware `getUser()` call briefly failed, got the login page's HTML
+back in place of an action response. Next surfaces that as "An unexpected
+response was received from the server." A signed-out action POST against a
+local production build returned `307 → /login`.
+
+Fixes:
+- The middleware no longer redirects requests carrying the `next-action`
+  header. Every action already re-checks the session itself, and the cookie
+  refresh still runs.
+- `savePurchaseOrder` now returns `{ error }` instead of throwing. Production
+  builds replace a thrown action's message with a generic one, so its own
+  validation messages were unreadable too. It checks the session first and
+  says plainly when the user has been signed out, rather than letting
+  `getCurrentProfile` redirect, which would navigate away and discard the
+  typed lines.
+- `PurchaseOrderForm` shows that message, or a "couldn't reach the server"
+  one for a network failure, and keeps every line on screen to retry.
+
+Verified against a local `next start`: the same signed-out POST now returns
+`200 text/x-component` with the readable error, and the pre-fix build
+returned the `307`. `tsc`, `eslint .` and `npm run build` are clean.

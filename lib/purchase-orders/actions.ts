@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { getCurrentProfile, requireRole } from "@/lib/auth/profile";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { createClient } from "@/lib/supabase/server";
 import type { Database } from "@/lib/supabase/database.types";
 
 // Purchase orders (see CLAUDE.md's "Purchase amounts, purchase orders,
@@ -184,22 +185,38 @@ export type PurchaseOrderLineInput = {
   productId: string | null;
 };
 
+// Returns { error } instead of throwing: a long order can take a while to
+// type, and production builds hide a thrown action's message behind a
+// generic one. Returning keeps the real reason readable and leaves every
+// line the user typed on screen so they can fix it and save again.
 export async function savePurchaseOrder(input: {
   id?: string | null;
   orderDate: string;
   supplierName: string;
   notes: string;
   lines: PurchaseOrderLineInput[];
-}) {
+}): Promise<{ id: string; error?: undefined } | { id?: undefined; error: string }> {
+  // Checked here rather than left to getCurrentProfile's redirect, which
+  // would navigate away and throw the form away with it.
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return {
+      error:
+        "You've been signed out, so this wasn't saved. Your changes are still here — open the app in a new tab, sign in, then come back and press save again.",
+    };
+  }
   const profile = await getCurrentProfile();
   requireRole(profile, ["ADMIN", "STOREKEEPER"]);
 
-  if (!input.orderDate) throw new Error("Choose the order date.");
+  if (!input.orderDate) return { error: "Choose the order date." };
   const lines = input.lines.filter((l) => l.description.trim() !== "" || (l.amount ?? 0) > 0 || l.quantityText.trim() !== "");
-  if (lines.length === 0) throw new Error("Add at least one item.");
+  if (lines.length === 0) return { error: "Add at least one item." };
   for (const [i, l] of lines.entries()) {
-    if (!l.description.trim()) throw new Error(`Item ${i + 1} needs a description.`);
-    if (l.amount != null && (!Number.isFinite(l.amount) || l.amount < 0)) throw new Error(`Item ${i + 1}'s price must be zero or more.`);
+    if (!l.description.trim()) return { error: `Item ${i + 1} needs a description.` };
+    if (l.amount != null && (!Number.isFinite(l.amount) || l.amount < 0)) return { error: `Item ${i + 1}'s price must be zero or more.` };
   }
 
   const admin = createAdminClient();
@@ -217,7 +234,7 @@ export async function savePurchaseOrder(input: {
       product_id: l.productId ?? "",
     })),
   });
-  if (error) throw new Error(error.message);
+  if (error) return { error: error.message };
 
   revalidatePath("/purchase-orders");
   revalidatePath("/reports");

@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { getCurrentProfile, requireRole } from "@/lib/auth/profile";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { getAllBalances } from "@/lib/balances";
 import type { Database } from "@/lib/supabase/database.types";
 
 type AdminClient = ReturnType<typeof createAdminClient>;
@@ -16,8 +17,11 @@ async function getCentralStoreDepartment(admin: AdminClient) {
 }
 
 // ============================================================================
-// PRODUCT SEARCH (live, as-you-type combobox on the Purchases/Requisitions
-// batch forms)
+// SEARCH CONTEXT — what the Purchases, Purchase order and Requisitions
+// product pickers need, loaded once per day/destination and searched in the
+// browser (lib/search/useInstantSearch.ts) instead of a server round trip
+// per keystroke. The product names come from the cached catalogue
+// (lib/catalogue); these add the stock figures.
 // ============================================================================
 
 export type PurchaseProductResult = {
@@ -28,49 +32,16 @@ export type PurchaseProductResult = {
   availableQty: number | null;
 };
 
-// Every active catalogue product is searchable. One the central store doesn't
-// stock yet comes back with assignedToCentral = false / availableQty = null
-// (get_department_balance only returns assigned products); posting it makes
-// post_purchase_batch assign it to the central store first. An item that
-// isn't in the catalogue at all is recorded as an unstocked receipt line
-// instead (purchase_unstocked_lines) — see SPEC.md.
-// Performance note: this used to (a) fetch the central store department,
-// then (b) search products, then (c) call get_department_balance for the
-// WHOLE department — three sequential round trips, the last one recomputing
-// a balance for every assigned product even though only ~20 results are
-// ever shown. (a) and (b) don't depend on each other, so they now run in
-// parallel; (c) now passes the matched product ids so the balance function
-// only computes (and returns) rows for products actually on screen. See
-// CLAUDE.md's "Search performance" note for the measurements behind this.
-export async function searchProductsForPurchase(query: string, businessDay: string): Promise<PurchaseProductResult[]> {
+// The central store's closing figure per product it stocks, as at the day.
+// A product missing from the map isn't stocked there yet (posting a purchase
+// of it assigns it — see post_purchase_batch).
+export async function getCentralStockContext(businessDay: string): Promise<{ balances: Record<string, number> }> {
   const profile = await getCurrentProfile();
   requireRole(profile, ["ADMIN", "STOREKEEPER"]);
-
   const admin = createAdminClient();
-
-  const trimmed = query.trim();
-  let productsQuery = admin.from("products").select("id, code, name").eq("is_active", true).order("name").limit(20);
-  if (trimmed) productsQuery = productsQuery.or(`code.ilike.%${trimmed}%,name.ilike.%${trimmed}%`);
-
-  const [central, { data: products, error }] = await Promise.all([getCentralStoreDepartment(admin), productsQuery]);
-  if (error) throw new Error(error.message);
-  if (!products || products.length === 0) return [];
-
-  const { data: balances, error: balanceError } = await admin.rpc("get_department_balance", {
-    p_department_id: central.id,
-    p_as_at_date: businessDay,
-    p_product_ids: products.map((p) => p.id),
-  });
-  if (balanceError) throw new Error(balanceError.message);
-  const balanceByProduct = new Map((balances ?? []).map((b) => [b.product_id, b.closing_qty]));
-
-  return products.map((p) => ({
-    id: p.id,
-    code: p.code,
-    name: p.name,
-    assignedToCentral: balanceByProduct.has(p.id),
-    availableQty: balanceByProduct.get(p.id) ?? null,
-  }));
+  const central = await getCentralStoreDepartment(admin);
+  const rows = await getAllBalances(admin, central.id, businessDay);
+  return { balances: Object.fromEntries(rows.map((r) => [r.product_id, r.closing_qty])) };
 }
 
 export type RequisitionProductResult = {
@@ -81,66 +52,32 @@ export type RequisitionProductResult = {
   availableQty: number | null;
 };
 
-// Restricted to active products assigned to the destination department — you
-// can't sensibly requisition something the department doesn't stock. Results
-// still surface unassigned matches (flagged, not hidden) so the UI can say so
-// plainly and link to the assignment screen, per SPEC.md.
-//
-// Exception: a department flagged stocks_products = false (e.g. a kitchen —
-// it receives transfers but never holds an ongoing ledger balance, see
-// CLAUDE.md's follow-up) has no meaningful concept of "assigned" at all, so
-// every product comes back usable regardless of product_assignments — the
-// whole point of the flag is to waive this gate, not just hide the warning.
-//
-// Performance note: central-store lookup and the product search are
-// independent, so they run in parallel; the assignment check and the
-// balance figure are both independent of each other once the matched
-// product ids are known, so they also run in parallel — four sequential
-// round trips down to two. The balance call is scoped to just the matched
-// products instead of recomputing the whole central store on every
-// keystroke — see CLAUDE.md's "Search performance" note.
-export async function searchProductsForRequisition(
-  query: string,
+// Central-store figures plus which products the destination stocks. A
+// destination flagged stocks_products = false (e.g. a kitchen — see
+// CLAUDE.md) waives the assignment gate entirely: every product is usable.
+export async function getRequisitionContext(
   toDepartmentId: string,
   businessDay: string
-): Promise<RequisitionProductResult[]> {
+): Promise<{ balances: Record<string, number>; assignedIds: string[]; stocksProducts: boolean }> {
   const profile = await getCurrentProfile();
   requireRole(profile, ["ADMIN", "STOREKEEPER"]);
-
   const admin = createAdminClient();
 
-  const trimmed = query.trim();
-  let productsQuery = admin.from("products").select("id, code, name").eq("is_active", true).order("name").limit(20);
-  if (trimmed) productsQuery = productsQuery.or(`code.ilike.%${trimmed}%,name.ilike.%${trimmed}%`);
-
-  const [central, destination, { data: products, error }] = await Promise.all([
+  const [central, destination, assignments] = await Promise.all([
     getCentralStoreDepartment(admin),
     admin.from("departments").select("stocks_products").eq("id", toDepartmentId).single(),
-    productsQuery,
+    admin.from("product_assignments").select("product_id").eq("department_id", toDepartmentId),
   ]);
   if (toDepartmentId === central.id) throw new Error("Requisitions cannot target the central store.");
   if (destination.error) throw new Error(destination.error.message);
-  if (error) throw new Error(error.message);
-  if (!products || products.length === 0) return [];
+  if (assignments.error) throw new Error(assignments.error.message);
+  const rows = await getAllBalances(admin, central.id, businessDay);
 
-  const destinationStocksProducts = destination.data.stocks_products;
-  const productIds = products.map((p) => p.id);
-  const [{ data: assignments, error: assignError }, { data: balances, error: balanceError }] = await Promise.all([
-    admin.from("product_assignments").select("product_id").eq("department_id", toDepartmentId).in("product_id", productIds),
-    admin.rpc("get_department_balance", { p_department_id: central.id, p_as_at_date: businessDay, p_product_ids: productIds }),
-  ]);
-  if (assignError) throw new Error(assignError.message);
-  if (balanceError) throw new Error(balanceError.message);
-  const assignedIds = new Set((assignments ?? []).map((a) => a.product_id));
-  const balanceByProduct = new Map((balances ?? []).map((b) => [b.product_id, b.closing_qty]));
-
-  return products.map((p) => ({
-    id: p.id,
-    code: p.code,
-    name: p.name,
-    assignedToDestination: destinationStocksProducts ? assignedIds.has(p.id) : true,
-    availableQty: balanceByProduct.get(p.id) ?? null,
-  }));
+  return {
+    balances: Object.fromEntries(rows.map((r) => [r.product_id, r.closing_qty])),
+    assignedIds: (assignments.data ?? []).map((a) => a.product_id),
+    stocksProducts: destination.data.stocks_products,
+  };
 }
 
 export async function listRequisitionDestinations() {

@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { getCurrentProfile, requireRole } from "@/lib/auth/profile";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { getAllBalances } from "@/lib/balances";
 import { ADJUSTMENT_CATEGORIES } from "@/lib/movements/labels";
 
 // Stock adjustments (admin only): add or remove stock from one department
@@ -36,29 +37,15 @@ export type AdjustmentProductResult = {
   unitCost: number;
 };
 
-// Only products the department stocks — the balance it shows is the closing
-// figure for the chosen business day, the same one post_stock_adjustment
-// re-checks a removal against.
-export async function searchProductsForAdjustment(departmentId: string, query: string, businessDay: string): Promise<AdjustmentProductResult[]> {
+// Every product the department stocks with its closing figure for the
+// business day — the same figure post_stock_adjustment re-checks a removal
+// against. Loaded once per department/day and searched in the browser.
+export async function getAdjustmentContext(departmentId: string, businessDay: string): Promise<AdjustmentProductResult[]> {
   const profile = await getCurrentProfile();
   requireRole(profile, ["ADMIN"]);
   const admin = createAdminClient();
-
-  const trimmed = query.trim();
-  let productsQuery = admin.from("products").select("id").eq("is_active", true).order("name").limit(40);
-  if (trimmed) productsQuery = productsQuery.or(`code.ilike.%${trimmed}%,name.ilike.%${trimmed}%`);
-  const { data: products, error } = await productsQuery;
-  if (error) throw new Error(error.message);
-  if (!products || products.length === 0) return [];
-
-  const { data: balances, error: balanceError } = await admin.rpc("get_department_balance", {
-    p_department_id: departmentId,
-    p_as_at_date: businessDay,
-    p_product_ids: products.map((p) => p.id),
-  });
-  if (balanceError) throw new Error(balanceError.message);
-
-  return (balances ?? []).slice(0, 20).map((b) => ({
+  const rows = await getAllBalances(admin, departmentId, businessDay);
+  return rows.map((b) => ({
     id: b.product_id,
     code: b.product_code,
     name: b.product_name,

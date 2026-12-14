@@ -7,12 +7,13 @@ import { Input } from "@/components/ui/Input";
 import { Spinner } from "@/components/ui/Spinner";
 import {
   postStockAdjustment,
-  searchProductsForAdjustment,
+  getAdjustmentContext,
   type AdjustmentDepartment,
   type AdjustmentProductResult,
 } from "@/lib/adjustments/actions";
 import { ADJUSTMENT_CATEGORIES } from "@/lib/movements/labels";
-import { useDebouncedSearch } from "@/lib/useDebouncedSearch";
+import { useInstantSearch } from "@/lib/search/useInstantSearch";
+import { useServerContext } from "@/lib/search/useServerContext";
 import { formatNaira } from "@/lib/format";
 import { formatWeekdayDate } from "@/lib/dates";
 
@@ -31,8 +32,16 @@ export function AdjustmentForm({ departments, initialBusinessDay }: { department
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
 
-  const { query, results, searching, handleChange, setDisplayText, setResults, reset } = useDebouncedSearch((q: string) =>
-    searchProductsForAdjustment(departmentId, q, businessDay)
+  // The department's products and closing figures, loaded once per
+  // department/day and searched locally (lib/search).
+  const { data: stocked, refresh: refreshStocked } = useServerContext(
+    departmentId ? `adjustment:${departmentId}:${businessDay}` : null,
+    () => getAdjustmentContext(departmentId, businessDay)
+  );
+  const { query, results, searching, handleChange, setDisplayText, setResults, reset } = useInstantSearch(
+    stocked,
+    (p) => p.name,
+    (p) => p.code
   );
 
   // A different department or day changes the balance — start the pick over.
@@ -82,6 +91,7 @@ export function AdjustmentForm({ departments, initialBusinessDay }: { department
       setQty("");
       setCategory("");
       setNote("");
+      refreshStocked();
       router.refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not record this adjustment.");

@@ -46,23 +46,6 @@ export async function listDepartmentAssignments(departmentId: string): Promise<D
     });
 }
 
-export async function searchUnassignedProducts(departmentId: string, query: string) {
-  const profile = await getCurrentProfile();
-  requireRole(profile, ["ADMIN"]);
-
-  const admin = createAdminClient();
-  const { data: assigned } = await admin.from("product_assignments").select("product_id").eq("department_id", departmentId);
-  const assignedIds = (assigned ?? []).map((r) => r.product_id);
-
-  let q = admin.from("products").select("id, code, name").eq("is_active", true).order("name").limit(20);
-  if (query.trim()) q = q.or(`code.ilike.%${query.trim()}%,name.ilike.%${query.trim()}%`);
-  if (assignedIds.length > 0) q = q.not("id", "in", `(${assignedIds.join(",")})`);
-
-  const { data, error } = await q;
-  if (error) throw new Error(error.message);
-  return data ?? [];
-}
-
 export async function addProductsToDepartment(departmentId: string, productIds: string[]) {
   const profile = await getCurrentProfile();
   requireRole(profile, ["ADMIN"]);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Card } from "@/components/ui/Card";
 import { Btn } from "@/components/ui/Button";
@@ -13,10 +13,12 @@ import { Tag } from "@/components/ui/Tag";
 import {
   listReceivers,
   postRequisitionBatch,
-  searchProductsForRequisition,
+  getRequisitionContext,
   type RequisitionProductResult,
 } from "@/lib/movements/actions";
-import { useDebouncedSearch } from "@/lib/useDebouncedSearch";
+import { useInstantSearch } from "@/lib/search/useInstantSearch";
+import { useServerContext } from "@/lib/search/useServerContext";
+import { useProductCatalogue } from "@/lib/catalogue/useProductCatalogue";
 
 type BatchLine = {
   productId: string;
@@ -38,6 +40,13 @@ export function RequisitionBatchForm({
   const [businessDay, setBusinessDay] = useState(initialBusinessDay);
   const [toDepartmentId, setToDepartmentId] = useState("");
   const [receivedBy, setReceivedBy] = useState("");
+  // Product names from the browser cache, stock figures loaded once per
+  // destination/day — searching filters locally (lib/search).
+  const catalogue = useProductCatalogue();
+  const { data: context, refresh: refreshContext } = useServerContext(
+    toDepartmentId ? `requisition:${toDepartmentId}:${businessDay}` : null,
+    () => getRequisitionContext(toDepartmentId, businessDay)
+  );
   const [receivers, setReceivers] = useState<{ id: string; full_name: string }[]>([]);
 
   const {
@@ -48,7 +57,22 @@ export function RequisitionBatchForm({
     setDisplayText,
     setResults,
     reset: resetSearch,
-  } = useDebouncedSearch((q: string) => searchProductsForRequisition(q, toDepartmentId, businessDay));
+  } = useInstantSearch(
+    useMemo<RequisitionProductResult[] | null>(() => {
+      if (!catalogue || !context) return null;
+      const assigned = new Set(context.assignedIds);
+      return catalogue.map((p) => ({
+        id: p.id,
+        code: p.code,
+        name: p.name,
+        assignedToDestination: context.stocksProducts ? assigned.has(p.id) : true,
+        availableQty: context.balances[p.id] ?? null,
+      }));
+    }, [catalogue, context]),
+    (p) => p.name,
+    (p) => p.code,
+    { bonus: (p) => (p.assignedToDestination ? 5 : 0) }
+  );
   const [picked, setPicked] = useState<RequisitionProductResult | null>(null);
   const [qty, setQty] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
@@ -164,6 +188,7 @@ export function RequisitionBatchForm({
         totalQty: lines.reduce((sum, l) => sum + l.quantity, 0),
       });
       setLines([]);
+      refreshContext();
     } catch (e) {
       setPostError(e instanceof Error ? e.message : "Could not post this batch.");
     } finally {

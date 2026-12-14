@@ -2314,3 +2314,63 @@ Fixes:
 Verified against a local `next start`: the same signed-out POST now returns
 `200 text/x-component` with the readable error, and the pre-fix build
 returned the `307`. `tsc`, `eslint .` and `npm run build` are clean.
+
+**Instant search everywhere + purchase-order price suggestions (new
+features, no phase number).** Product search felt slow. Every picker called
+a server action per keystroke after a 250 ms debounce, then made two or
+three database round trips (~600–700 ms each time). The settled model is in
+SPEC.md's "Instant product search and purchase-order price suggestions".
+
+New modules:
+- `lib/search/fuzzy.ts` — a typo- and abbreviation-tolerant ranker, pure
+  and dependency-free. Checked with `tsx`: Garru→Garri, hiniken→Heineken,
+  barcadi→Bacardi, "smirnof dbl"→Smirnoff Double Black. About 1.5 ms per
+  keystroke over 1,000 products.
+- `lib/search/useInstantSearch.ts` — the same return shape as the deleted
+  `lib/useDebouncedSearch.ts`, so each form swapped one hook call.
+- `lib/search/useServerContext.ts` — a session-cached per-screen loader.
+  It refreshes on focus, when older than its maximum age on reuse, and on
+  `refresh()` after a posting.
+- `lib/catalogue/` — `getProductCatalogue()` plus `useProductCatalogue()`,
+  cached in memory and `localStorage`.
+- `lib/balances.ts` — `getAllBalances()`, which pages
+  `get_department_balance` past PostgREST's 1,000-row cap.
+
+The per-keystroke actions (`searchProductsForPurchase`, `…ForRequisition`,
+`…ForSale`, `…ForAdjustment`, `searchUnassignedProducts`) are replaced by
+loaders:
+- `getCentralStockContext(day)`
+- `getRequisitionContext(dest, day)`
+- `getAdjustmentContext(dept, day)`
+- `getSalesContext`, which now also returns `existingSales`. The sales form
+  re-reads it after posting and on focus, so "already posted" stays
+  current.
+
+The result types are unchanged and built in the browser from catalogue plus
+context. Server-side stock re-checks on posting are unchanged.
+
+Price suggestions use `getPurchasePriceHistory()`
+(`lib/purchase-orders/actions.ts`, ADMIN/STOREKEEPER). It reads the last
+365 days of priced PO lines (not REJECTED), non-reversed PURCHASE movements
+and non-reversed unstocked lines, newest first. `PurchaseOrderForm` groups
+them by normalized name (up to three distinct quantity/price pairs each),
+fuzzy-matches the line being typed, and shows up to 3 items × 2 recent
+prices as tappable cards above the stock-product matches. The dropdown now
+opens on typing only, not on focus, so tabbing through a long order doesn't
+pop it on every line.
+
+Verified:
+- **Queries:** every new query builder ran read-only against live data with
+  the service key. Catalogue 368 rows / ~0.5 s, central balances 368 /
+  ~0.7 s, PO lines 121, purchases 23, unstocked 45, all error-free. Each runs
+  once per screen visit rather than per keystroke.
+- **Preview:** a temporary mocked preview of the real `PurchaseOrderForm`
+  (deleted afterwards), run with Playwright. At 1440 px and 390 px, typing
+  "Garru" showed the Garri cards within ~60–120 ms of starting to type.
+  Tapping one filled "Garri", "2 bags" and 24000, and "smirnof dbl" found
+  Smirnoff Double Black. No overflow and no console errors.
+- **Not verified:** the other forms signed in against real data, since the
+  throwaway-account limitation still stands. They share the same hook and
+  loaders.
+
+`tsc`, `eslint .` and `npm run build` are clean.

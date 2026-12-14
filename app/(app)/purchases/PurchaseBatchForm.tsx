@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Check,
   FileText,
@@ -17,12 +17,14 @@ import { Input } from "@/components/ui/Input";
 import { Tag } from "@/components/ui/Tag";
 import {
   postPurchaseBatch,
-  searchProductsForPurchase,
+  getCentralStockContext,
   type PurchaseProductResult,
 } from "@/lib/movements/actions";
 import type { ReceivablePurchaseOrder } from "@/lib/purchase-orders/actions";
 import { formatPoNumber } from "@/lib/purchase-orders/format";
-import { useDebouncedSearch } from "@/lib/useDebouncedSearch";
+import { useInstantSearch } from "@/lib/search/useInstantSearch";
+import { useServerContext } from "@/lib/search/useServerContext";
+import { useProductCatalogue } from "@/lib/catalogue/useProductCatalogue";
 import { formatNaira } from "@/lib/format";
 import { formatWeekdayDate } from "@/lib/dates";
 
@@ -100,6 +102,14 @@ export function PurchaseBatchForm({
   );
   const [invoiceReference, setInvoiceReference] = useState("");
 
+  // Every product (cached in the browser) plus the central store's figures
+  // for the day, loaded once — typing filters locally (lib/search).
+  const catalogue = useProductCatalogue();
+  const { data: central, refresh: refreshCentral } = useServerContext(
+    `central:${businessDay}`,
+    () => getCentralStockContext(businessDay),
+  );
+
   const {
     query: search,
     results,
@@ -108,8 +118,20 @@ export function PurchaseBatchForm({
     setDisplayText,
     setResults,
     reset: resetSearch,
-  } = useDebouncedSearch((q: string) =>
-    searchProductsForPurchase(q, businessDay),
+  } = useInstantSearch(
+    useMemo<PurchaseProductResult[] | null>(() => {
+      if (!catalogue || !central) return null;
+      return catalogue.map((p) => ({
+        id: p.id,
+        code: p.code,
+        name: p.name,
+        assignedToCentral: p.id in central.balances,
+        availableQty: central.balances[p.id] ?? null,
+      }));
+    }, [catalogue, central]),
+    (p) => p.name,
+    (p) => p.code,
+    { bonus: (p) => (p.assignedToCentral ? 5 : 0) },
   );
   const [picked, setPicked] = useState<PurchaseProductResult | null>(null);
   const [unstocked, setUnstocked] = useState<string | null>(null); // description being added as an unstocked item
@@ -301,6 +323,7 @@ export function PurchaseBatchForm({
         totalAmount,
       });
       setLines([]);
+      refreshCentral();
     } catch (e) {
       setPostError(
         e instanceof Error ? e.message : "Could not post this purchase.",

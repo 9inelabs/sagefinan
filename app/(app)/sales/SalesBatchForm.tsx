@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, History, Minus, Plus, Search, ShoppingBag, Store, X } from "lucide-react";
 import { Btn } from "@/components/ui/Button";
 import { LoadingBlock, Spinner } from "@/components/ui/Spinner";
@@ -13,12 +13,12 @@ import {
   saveSalesDraft,
   clearSalesDraft,
   postSalesBatch,
-  searchProductsForSale,
   type SalesContextProduct,
   type SalesProductResult,
   type SaleDraftLine,
 } from "@/lib/sales/actions";
-import { useDebouncedSearch } from "@/lib/useDebouncedSearch";
+import { useInstantSearch } from "@/lib/search/useInstantSearch";
+import { useProductCatalogue } from "@/lib/catalogue/useProductCatalogue";
 
 type BatchLine = SaleDraftLine;
 
@@ -36,6 +36,9 @@ export function SalesBatchForm({
   const departmentName = fixedDepartment?.name ?? departments.find((d) => d.id === departmentId)?.name ?? "";
 
   const [contextProducts, setContextProducts] = useState<SalesContextProduct[]>([]);
+  // null until the department/day context has loaded — search waits for it.
+  const [existingSales, setExistingSales] = useState<Record<string, { movementId: string; quantity: number }> | null>(null);
+  const catalogue = useProductCatalogue();
   const [showUntouched, setShowUntouched] = useState(false);
 
   const [lines, setLines] = useState<BatchLine[]>([]);
@@ -50,7 +53,27 @@ export function SalesBatchForm({
     setDisplayText,
     setResults,
     reset: resetSearch,
-  } = useDebouncedSearch((q: string) => searchProductsForSale(q, departmentId, businessDay));
+  } = useInstantSearch(
+    useMemo<SalesProductResult[] | null>(() => {
+      if (!catalogue || !existingSales) return null;
+      const assigned = new Map(contextProducts.map((p) => [p.id, p]));
+      return catalogue.map((p) => {
+        const c = assigned.get(p.id);
+        return {
+          id: p.id,
+          code: p.code,
+          name: p.name,
+          assignedToDepartment: !!c,
+          openingQty: c?.openingQty ?? 0,
+          receivedQty: c?.receivedQty ?? 0,
+          existingSale: existingSales[p.id] ?? null,
+        };
+      });
+    }, [catalogue, contextProducts, existingSales]),
+    (p) => p.name,
+    (p) => p.code,
+    { bonus: (p) => (p.assignedToDepartment ? 5 : 0) }
+  );
   const [picked, setPicked] = useState<SalesProductResult | null>(null);
   const [qty, setQty] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
@@ -77,6 +100,7 @@ export function SalesBatchForm({
     resetSearch();
     resetAddState();
 
+    setExistingSales(null);
     if (!departmentId) {
       setLines([]);
       setContextProducts([]);
@@ -88,6 +112,8 @@ export function SalesBatchForm({
       ([context, draft]) => {
         if (cancelled) return;
         setContextProducts(context.products);
+        setExistingSales(context.existingSales);
+        loadedAt.current = Date.now();
         if (draft && draft.length > 0) {
           setLines(draft);
           setRestoredNotice(true);
@@ -102,6 +128,32 @@ export function SalesBatchForm({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [departmentId, businessDay]);
+
+  // Re-read the stock figures and already-posted sales in place (after
+  // posting, and when the tab regains focus) so the instant search never
+  // works from stale figures for long. The server re-checks on post anyway.
+  const loadedAt = useRef(0);
+  const current = useRef({ departmentId, businessDay });
+  current.current = { departmentId, businessDay };
+  const refreshContext = useCallback(() => {
+    const { departmentId: d, businessDay: day } = current.current;
+    if (!d) return;
+    getSalesContext(d, day)
+      .then((context) => {
+        if (current.current.departmentId !== d || current.current.businessDay !== day) return;
+        setContextProducts(context.products);
+        setExistingSales(context.existingSales);
+        loadedAt.current = Date.now();
+      })
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && Date.now() - loadedAt.current > 15_000) refreshContext();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [refreshContext]);
 
   useEffect(() => {
     if (!draftLoaded || !departmentId) return;
@@ -225,6 +277,7 @@ export function SalesBatchForm({
         totalQty: lines.reduce((sum, l) => sum + l.quantity, 0),
       });
       setLines([]);
+      refreshContext();
     } catch (e) {
       setPostError(e instanceof Error ? e.message : "Could not post this batch.");
     } finally {

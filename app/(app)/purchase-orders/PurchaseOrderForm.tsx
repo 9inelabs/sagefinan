@@ -1,15 +1,24 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useRouter } from "nextjs-toploader/app";
-import { Check, Link2, Plus, Send, Trash2, X } from "lucide-react";
+import { Check, History, Link2, Plus, Send, Trash2, X } from "lucide-react";
 import { Input } from "@/components/ui/Input";
 import { Spinner } from "@/components/ui/Spinner";
-import { approvePurchaseOrder, savePurchaseOrder, type PurchaseOrderDetail } from "@/lib/purchase-orders/actions";
-import { searchProductsForPurchase, type PurchaseProductResult } from "@/lib/movements/actions";
-import { useDebouncedSearch } from "@/lib/useDebouncedSearch";
+import {
+  approvePurchaseOrder,
+  getPurchasePriceHistory,
+  savePurchaseOrder,
+  type PriceHistoryEntry,
+  type PurchaseOrderDetail,
+} from "@/lib/purchase-orders/actions";
+import { getCentralStockContext, type PurchaseProductResult } from "@/lib/movements/actions";
+import { useServerContext } from "@/lib/search/useServerContext";
+import { useProductCatalogue } from "@/lib/catalogue/useProductCatalogue";
+import { fuzzySearch, normalize, prepare } from "@/lib/search/fuzzy";
 import { formatNaira } from "@/lib/format";
+import { formatPoDate } from "@/lib/dates";
 
 // A purchase order line mirrors the hotel's paper PO: free-text description,
 // free-text quantity ("5 paints", "1/2 bag"), and the line's total price.
@@ -28,6 +37,30 @@ type Line = {
 let nextKey = 1;
 function blankLine(): Line {
   return { key: nextKey++, description: "", quantityText: "", amount: "", productId: null, productCode: null };
+}
+
+// Past prices grouped by item name (spelling-insensitive), newest first,
+// keeping up to three distinct quantity/price pairs per item.
+type PriceGroup = { name: string; productId: string | null; productCode: string | null; entries: PriceHistoryEntry[] };
+
+function groupHistory(history: PriceHistoryEntry[]): PriceGroup[] {
+  const groups = new Map<string, PriceGroup>();
+  for (const e of history) {
+    const key = normalize(e.name);
+    if (!key) continue;
+    let g = groups.get(key);
+    if (!g) {
+      g = { name: e.name, productId: e.productId, productCode: e.productCode, entries: [] };
+      groups.set(key, g);
+    }
+    if (!g.productId && e.productId) {
+      g.productId = e.productId;
+      g.productCode = e.productCode;
+    }
+    const same = g.entries.some((x) => x.amount === e.amount && normalize(x.quantityText ?? "") === normalize(e.quantityText ?? ""));
+    if (!same && g.entries.length < 3) g.entries.push(e);
+  }
+  return [...groups.values()];
 }
 
 function parseAmount(v: string) {
@@ -72,9 +105,39 @@ export function PurchaseOrderForm({
   const [saving, setSaving] = useState<null | "save" | "approve">(null);
   const [error, setError] = useState<string | null>(null);
 
-  const { results, searching, handleChange: suggest, setResults, reset } = useDebouncedSearch((q: string) =>
-    searchProductsForPurchase(q, today)
+  // Everything the line suggestions need is loaded once and matched in the
+  // browser as you type (lib/search): the cached product list, the central
+  // store's stock (for the "new to the store" label) and the last year of
+  // purchase prices.
+  const catalogue = useProductCatalogue();
+  const { data: central } = useServerContext(`central:${today}`, () => getCentralStockContext(today));
+  const { data: history } = useServerContext("purchase-price-history", () => getPurchasePriceHistory(), 5 * 60_000);
+
+  const preparedProducts = useMemo(() => {
+    if (!catalogue) return null;
+    const items: PurchaseProductResult[] = catalogue.map((p) => ({
+      id: p.id,
+      code: p.code,
+      name: p.name,
+      assignedToCentral: central ? p.id in central.balances : true,
+      availableQty: central?.balances[p.id] ?? null,
+    }));
+    return prepare(items, (p) => p.name, (p) => p.code);
+  }, [catalogue, central]);
+  const preparedHistory = useMemo(() => (history ? prepare(groupHistory(history), (g) => g.name) : null), [history]);
+
+  const activeLine = lines.find((l) => l.key === activeKey) ?? null;
+  const activeText = activeLine && activeLine.description.trim().length >= 2 ? activeLine.description : "";
+  const results = useMemo(
+    () => (activeText && preparedProducts ? fuzzySearch(preparedProducts, activeText, 8, (p) => (p.assignedToCentral ? 5 : 0)) : []),
+    [activeText, preparedProducts]
   );
+  // Up to three matching items, two most recent prices each.
+  const priceCards = useMemo(() => {
+    if (!activeText || !preparedHistory) return [];
+    return fuzzySearch(preparedHistory, activeText, 3).flatMap((g) => g.entries.slice(0, 2).map((e) => ({ group: g, entry: e })));
+  }, [activeText, preparedHistory]);
+  const searching = !!activeText && !preparedProducts;
 
   function update(key: number, patch: Partial<Line>) {
     setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
@@ -83,7 +146,19 @@ export function PurchaseOrderForm({
 
   function linkProduct(key: number, p: PurchaseProductResult) {
     update(key, { description: p.name, productId: p.id, productCode: p.code });
-    setResults([]);
+    setActiveKey(null);
+  }
+
+  // A "last bought" card: use its name (fixing any typo), quantity and price
+  // — all still editable — and link the stock product if it was one.
+  function applyPrice(key: number, g: PriceGroup, e: PriceHistoryEntry) {
+    update(key, {
+      description: g.name,
+      quantityText: e.quantityText ?? "",
+      amount: String(e.amount),
+      productId: g.productId,
+      productCode: g.productCode,
+    });
     setActiveKey(null);
   }
 
@@ -183,13 +258,10 @@ export function PurchaseOrderForm({
                   <div className="relative">
                     <Input
                       value={l.description}
-                      onFocus={() => setActiveKey(l.key)}
                       onBlur={() => setTimeout(() => setActiveKey((k) => (k === l.key ? null : k)), 150)}
                       onChange={(e) => {
                         update(l.key, { description: e.target.value, productId: null, productCode: null });
                         setActiveKey(l.key);
-                        if (e.target.value.trim().length >= 2) suggest(e.target.value);
-                        else reset();
                       }}
                       placeholder="e.g. Fresh Tomato, Hero, Diesel"
                       className={l.productId ? "pr-24" : ""}
@@ -201,28 +273,62 @@ export function PurchaseOrderForm({
                       </span>
                     ) : null}
                   </div>
-                  {activeKey === l.key && (searching || results.length > 0) ? (
-                    <div className="absolute z-20 mt-1.5 w-full bg-white rounded-[12px] shadow-lift ring-1 ring-n200 max-h-60 overflow-y-auto p-1 animate-pop">
+                  {activeKey === l.key && (searching || results.length > 0 || priceCards.length > 0) ? (
+                    <div className="absolute z-20 mt-1.5 w-full bg-white rounded-[12px] shadow-lift ring-1 ring-n200 max-h-[22rem] overflow-y-auto p-1.5 animate-pop">
+                      {priceCards.length > 0 ? (
+                        <div className="pb-1">
+                          <p className="flex items-center gap-1 px-1.5 pt-0.5 pb-1.5 text-[10.5px] text-n600">
+                            <History size={12} strokeWidth={2} />
+                            Last bought — tap to use the same price, then change anything
+                          </p>
+                          <div className="grid grid-cols-1 min-[560px]:grid-cols-2 gap-1.5">
+                            {priceCards.map(({ group, entry }, ci) => (
+                              <button
+                                key={`${group.name}-${ci}`}
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => applyPrice(l.key, group, entry)}
+                                className="text-left rounded-[10px] ring-1 ring-inset ring-n200 hover:ring-brand-bright/60 hover:bg-brand-hover active:scale-[0.98] transition px-2.5 py-2 min-w-0"
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <span className="truncate text-[12px] font-medium text-ink">{group.name}</span>
+                                  {group.productId ? <Link2 size={11} strokeWidth={2} className="flex-none text-brand" /> : null}
+                                </span>
+                                <span className="block text-[13px] tabular-nums text-ink mt-0.5">
+                                  {formatNaira(entry.amount)}
+                                  {entry.quantityText ? <span className="text-n600 text-[12px]"> · {entry.quantityText}</span> : null}
+                                </span>
+                                <span className="block text-[10.5px] text-n600 mt-0.5">
+                                  {formatPoDate(entry.date)} · {entry.reference}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
                       {searching ? (
                         <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-n600">
                           <Spinner size={14} />
-                          Looking for matching stock products…
+                          Loading products…
                         </div>
-                      ) : (
-                        results.map((r) => (
-                          <button
-                            key={r.id}
-                            type="button"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => linkProduct(l.key, r)}
-                            className="w-full text-left flex items-center gap-2.5 px-2.5 py-2 rounded-[9px] text-[12.5px] hover:bg-brand-hover disabled:opacity-50"
-                          >
-                            <span className="flex-none text-[10.5px] tabular-nums text-n600 bg-n100 rounded-sm px-1.5 py-0.5">{r.code}</span>
-                            <span className="truncate flex-1">{r.name}</span>
-                            {!r.assignedToCentral ? <span className="text-[10.5px] text-brand">new to the store</span> : null}
-                          </button>
-                        ))
-                      )}
+                      ) : results.length > 0 ? (
+                        <div className={priceCards.length > 0 ? "mt-1 pt-1 border-t border-n100" : ""}>
+                          <p className="px-2.5 pt-1 pb-0.5 text-[10.5px] text-n600">Link to a stock product</p>
+                          {results.map((r) => (
+                            <button
+                              key={r.id}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => linkProduct(l.key, r)}
+                              className="w-full text-left flex items-center gap-2.5 px-2.5 py-2 rounded-[9px] text-[12.5px] hover:bg-brand-hover disabled:opacity-50"
+                            >
+                              <span className="flex-none text-[10.5px] tabular-nums text-n600 bg-n100 rounded-sm px-1.5 py-0.5">{r.code}</span>
+                              <span className="truncate flex-1">{r.name}</span>
+                              {!r.assignedToCentral ? <span className="text-[10.5px] text-brand">new to the store</span> : null}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                   <div className="grid grid-cols-2 gap-2 mt-2 min-[800px]:hidden">

@@ -1023,6 +1023,42 @@ amount paid; everything else shows value at cost. The old
 `/sales/history/receipt` and `/requisitions/history/receipt` URLs (and
 their `export-pdf`) redirect here.
 
+### Instant product search and purchase-order price suggestions (follow-up)
+
+**Search never waits on the network.** Every product picker (Purchase
+orders, Purchases, Requisitions, Sales entry, Adjustments, a department's
+"add products" box) filters a list already held in the browser:
+- **The product catalogue** (id, code and name only) is cached in memory
+  and in `localStorage`, and revalidated in the background at most every
+  three minutes.
+- **The screen's stock figures** for the chosen department and day are
+  loaded once, in a single call (`lib/search/useServerContext.ts`). They
+  refresh after a posting, when the tab regains focus, and when more than
+  30 seconds old on reuse.
+
+Every posting still re-checks stock on the server, so a figure that went
+stale between refreshes can never let a bad posting through.
+
+**Matching tolerates typos and abbreviations** (`lib/search/fuzzy.ts`):
+exact match beats starts-with, which beats word-prefix, then contains, then
+per-word typo tolerance. A word may be off by one edit at 4–5 letters or two
+edits at 6+ letters; 1–3-letter words must match as a prefix. "Garru" finds
+Garri, "hiniken" finds Heineken and "dbl" matches Double. Products the
+screen's department actually stocks win ties.
+
+**Price suggestions on purchase orders.** While a line's description is
+typed, "Last bought" cards show past prices for the closest-matching items
+(typos included), drawn from the last year of:
+- priced purchase order lines (rejected orders excluded),
+- stock purchases,
+- not-stocked purchases.
+
+Reversed entries are excluded. Each card shows the line total, the quantity,
+the date and the source (PO number or "Purchase"). Tapping a card fills the
+correctly spelled name, the quantity and the price, and links the stock
+product if the history has one; all of these stay editable.
+Stock-product matches for linking are listed underneath.
+
 ### Editing approved purchase orders (follow-up)
 
 An approved order can still be edited (items added, quantities or prices

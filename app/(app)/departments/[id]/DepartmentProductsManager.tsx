@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Input } from "@/components/ui/Input";
 import { Btn } from "@/components/ui/Button";
@@ -10,9 +10,10 @@ import {
   addProductsToDepartment,
   removeProductFromDepartment,
   reorderDepartmentProducts,
-  searchUnassignedProducts,
   setShelfOrder,
 } from "@/lib/product-assignments/actions";
+import { useProductCatalogue } from "@/lib/catalogue/useProductCatalogue";
+import { useInstantSearch } from "@/lib/search/useInstantSearch";
 
 function formatNaira(value: number) {
   return `₦${value.toLocaleString("en-NG", { maximumFractionDigits: 2 })}`;
@@ -39,31 +40,28 @@ export function DepartmentProductsManager({
 }) {
   const router = useRouter();
   const [products, setProducts] = useState(initialProducts);
-  const [search, setSearch] = useState("");
-  const [results, setResults] = useState<{ id: string; code: string; name: string }[]>([]);
+  // Products not yet in this department, searched instantly from the cached
+  // catalogue (lib/search) rather than a server call per keystroke.
+  const catalogue = useProductCatalogue();
+  const unassigned = useMemo(() => {
+    if (!catalogue) return null;
+    const assignedIds = new Set(products.map((p) => p.productId));
+    return catalogue.filter((p) => !assignedIds.has(p.id));
+  }, [catalogue, products]);
+  const { query: search, results, handleChange: runSearch, reset: resetSearch } = useInstantSearch(
+    unassigned,
+    (p) => p.name,
+    (p) => p.code
+  );
   const [selectedToAdd, setSelectedToAdd] = useState<Set<string>>(new Set());
   const [orderDrafts, setOrderDrafts] = useState<Record<string, string>>({});
   const dragIndex = useRef<number | null>(null);
-  let searchToken = 0;
-
-  async function runSearch(q: string) {
-    setSearch(q);
-    if (!q.trim()) {
-      setResults([]);
-      return;
-    }
-    const token = ++searchToken;
-    const data = await searchUnassignedProducts(departmentId, q);
-    if (token === searchToken) setResults(data);
-  }
-
   async function addSelected() {
     const ids = [...selectedToAdd];
     if (ids.length === 0) return;
     await addProductsToDepartment(departmentId, ids);
     setSelectedToAdd(new Set());
-    setResults([]);
-    setSearch("");
+    resetSearch();
     router.refresh();
   }
 

@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { getCurrentProfile, requireRole } from "@/lib/auth/profile";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { formatPoNumber } from "./format";
 import type { Database } from "@/lib/supabase/database.types";
 
 // Purchase orders (see CLAUDE.md's "Purchase amounts, purchase orders,
@@ -367,4 +368,121 @@ export async function getReceivablePurchaseOrder(id: string): Promise<Receivable
       })),
     unlinkedLines: po.lines.filter((l) => !l.productId).map((l) => ({ description: l.description, quantityText: l.quantityText, amount: l.amount ?? 0 })),
   };
+}
+
+// ============================================================================
+// PRICE HISTORY — what the purchase order form suggests as "last bought"
+// cards while a line is being typed. One load per visit; matching (with
+// typo tolerance) happens in the browser.
+// ============================================================================
+
+export type PriceHistoryEntry = {
+  name: string;
+  quantityText: string | null;
+  amount: number; // the line's total price
+  date: string;
+  reference: string; // "PO-0006" or "Purchase"
+  productId: string | null;
+  productCode: string | null;
+};
+
+// The last year of priced purchase order lines (rejected orders excluded),
+// stock purchases and not-stocked purchase lines, newest first. Reversed
+// purchases and reversal rows are left out so a corrected mistake never
+// comes back as a suggested price.
+export async function getPurchasePriceHistory(): Promise<PriceHistoryEntry[]> {
+  const profile = await getCurrentProfile();
+  requireRole(profile, ["ADMIN", "STOREKEEPER"]);
+  const admin = createAdminClient();
+  const since = new Date(Date.now() - 365 * 86_400_000).toISOString().slice(0, 10);
+
+  // PostgREST returns at most 1,000 rows per request — page each source.
+  async function all<R>(page: (from: number) => PromiseLike<{ data: R[] | null; error: { message: string } | null }>, cap = 5000) {
+    const rows: R[] = [];
+    for (let from = 0; from < cap; from += 1000) {
+      const { data, error } = await page(from);
+      if (error) throw new Error(error.message);
+      rows.push(...(data ?? []));
+      if (!data || data.length < 1000) break;
+    }
+    return rows;
+  }
+
+  const [poLines, purchases, unstocked] = await Promise.all([
+    all((from) =>
+      admin
+        .from("purchase_order_lines")
+        .select("description, quantity_text, amount, product_id, products(code), purchase_orders!inner(order_date, status, po_number)")
+        .not("amount", "is", null)
+        .neq("purchase_orders.status", "REJECTED")
+        .gte("purchase_orders.order_date", since)
+        .order("purchase_order_id", { ascending: false })
+        .range(from, from + 999)
+    ),
+    all((from) =>
+      admin
+        .from("movements_detail")
+        .select("product_id, product_code, product_name, quantity, amount, business_day")
+        .eq("type", "PURCHASE")
+        .is("reversal_of_movement_id", null)
+        .is("reversed_by_movement_id", null)
+        .not("amount", "is", null)
+        .gte("business_day", since)
+        .order("business_day", { ascending: false })
+        .range(from, from + 999)
+    ),
+    all((from) =>
+      admin
+        .from("purchase_unstocked_lines")
+        .select("id, description, quantity_text, amount, business_day, reversal_of_id")
+        .gte("business_day", since)
+        .order("business_day", { ascending: false })
+        .range(from, from + 999)
+    ),
+  ]);
+
+  const reversedUnstocked = new Set(unstocked.map((u) => u.reversal_of_id).filter((id): id is string => !!id));
+  const out: PriceHistoryEntry[] = [];
+  for (const l of poLines as unknown as {
+    description: string;
+    quantity_text: string | null;
+    amount: number;
+    product_id: string | null;
+    products: { code: string } | null;
+    purchase_orders: { order_date: string; po_number: number };
+  }[]) {
+    out.push({
+      name: l.description,
+      quantityText: l.quantity_text,
+      amount: Number(l.amount),
+      date: l.purchase_orders.order_date,
+      reference: formatPoNumber(l.purchase_orders.po_number),
+      productId: l.product_id,
+      productCode: l.products?.code ?? null,
+    });
+  }
+  for (const m of purchases) {
+    out.push({
+      name: m.product_name!,
+      quantityText: m.quantity != null ? String(m.quantity) : null,
+      amount: Number(m.amount),
+      date: m.business_day!,
+      reference: "Purchase",
+      productId: m.product_id,
+      productCode: m.product_code,
+    });
+  }
+  for (const u of unstocked) {
+    if (u.reversal_of_id || reversedUnstocked.has(u.id)) continue;
+    out.push({
+      name: u.description,
+      quantityText: u.quantity_text,
+      amount: Number(u.amount),
+      date: u.business_day,
+      reference: "Purchase",
+      productId: null,
+      productCode: null,
+    });
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date));
 }

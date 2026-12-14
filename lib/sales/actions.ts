@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { getCurrentProfile, requireRole, type CurrentProfile } from "@/lib/auth/profile";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { getAllBalances } from "@/lib/balances";
 import type { Database } from "@/lib/supabase/database.types";
 
 type AdminClient = ReturnType<typeof createAdminClient>;
@@ -62,11 +63,11 @@ export async function listSalesDepartments() {
 }
 
 // ============================================================================
-// PRODUCT SEARCH — restricted to products assigned to the selected
-// department (same reasoning as Requisitions' search, see lib/movements/actions.ts),
-// annotated with opening/received for the business day and whether a live
-// (non-reversed) SALE already exists for this product/day, so the batch form
-// can offer skip-or-correct before the line is even added.
+// PRODUCT SEARCH — built in the browser from the cached catalogue plus
+// getSalesContext below (lib/search/useInstantSearch.ts): each product is
+// flagged assigned-or-not to the department, with opening/received for the
+// business day and any live (non-reversed) SALE already posted for it, so
+// the batch form can offer skip-or-correct before the line is even added.
 // ============================================================================
 
 export type SalesProductResult = {
@@ -79,73 +80,17 @@ export type SalesProductResult = {
   existingSale: { movementId: string; quantity: number } | null;
 };
 
-// Performance note: assertNotCentralStore and the product search are
-// independent, so they run in parallel; the assignment check, the balance
-// figures and the existing-sale lookup are all independent of each other
-// once the matched product ids are known, so they also run in parallel —
-// five sequential round trips down to two. The balance call is scoped to
-// just the matched products instead of recomputing the whole department on
-// every keystroke — see CLAUDE.md's "Search performance" note.
-export async function searchProductsForSale(
-  query: string,
-  departmentId: string,
-  businessDay: string
-): Promise<SalesProductResult[]> {
-  const profile = await getCurrentProfile();
-  resolveDepartmentAccess(profile, departmentId);
-
-  const admin = createAdminClient();
-
-  const trimmed = query.trim();
-  let productsQuery = admin.from("products").select("id, code, name").eq("is_active", true).order("name").limit(20);
-  if (trimmed) productsQuery = productsQuery.or(`code.ilike.%${trimmed}%,name.ilike.%${trimmed}%`);
-
-  const [, { data: products, error }] = await Promise.all([assertNotCentralStore(admin, departmentId), productsQuery]);
-  if (error) throw new Error(error.message);
-  if (!products || products.length === 0) return [];
-
-  const productIds = products.map((p) => p.id);
-
-  const [
-    { data: assignments, error: assignError },
-    { data: balances, error: balanceError },
-    existingSaleByProduct,
-  ] = await Promise.all([
-    admin.from("product_assignments").select("product_id").eq("department_id", departmentId).in("product_id", productIds),
-    admin.rpc("get_department_balance", { p_department_id: departmentId, p_as_at_date: businessDay, p_product_ids: productIds }),
-    findLiveSalesForProducts(admin, departmentId, businessDay, productIds),
-  ]);
-  if (assignError) throw new Error(assignError.message);
-  if (balanceError) throw new Error(balanceError.message);
-  const assignedIds = new Set((assignments ?? []).map((a) => a.product_id));
-  const balanceByProduct = new Map((balances ?? []).map((b) => [b.product_id, b]));
-
-  return products.map((p) => {
-    const balance = balanceByProduct.get(p.id);
-    return {
-      id: p.id,
-      code: p.code,
-      name: p.name,
-      assignedToDepartment: assignedIds.has(p.id),
-      openingQty: balance?.opening_qty ?? 0,
-      receivedQty: balance?.received_qty ?? 0,
-      existingSale: existingSaleByProduct.get(p.id) ?? null,
-    };
-  });
-}
-
 // A "live" sale is an original (non-reversal) SALE row for this department/
 // business day that hasn't itself been reversed yet — see the migration
 // header on post_sales_batch for why this is the correct definition (a
 // correction always fully replaces: reverse the old row, insert a fresh one).
-async function findLiveSalesForProducts(admin: AdminClient, departmentId: string, businessDay: string, productIds: string[]) {
+async function findLiveSales(admin: AdminClient, departmentId: string, businessDay: string) {
   const { data, error } = await admin
     .from("movements")
     .select("id, product_id, quantity, reversal_of_movement_id")
     .eq("type", "SALE")
     .eq("from_department_id", departmentId)
-    .eq("business_day", businessDay)
-    .in("product_id", productIds);
+    .eq("business_day", businessDay);
   if (error) throw new Error(error.message);
 
   const rows = data ?? [];
@@ -173,28 +118,35 @@ export type SalesContextProduct = { id: string; code: string; name: string; open
 export async function getSalesContext(
   departmentId: string,
   businessDay: string
-): Promise<{ departmentName: string; products: SalesContextProduct[] }> {
+): Promise<{
+  departmentName: string;
+  products: SalesContextProduct[];
+  existingSales: Record<string, { movementId: string; quantity: number }>;
+}> {
   const profile = await getCurrentProfile();
   resolveDepartmentAccess(profile, departmentId);
 
   const admin = createAdminClient();
   const department = await assertNotCentralStore(admin, departmentId);
 
-  const { data, error } = await admin.rpc("get_department_balance", {
-    p_department_id: departmentId,
-    p_as_at_date: businessDay,
-  });
-  if (error) throw new Error(error.message);
+  // The same load also feeds the instant product search (every assigned
+  // product with its opening/received, plus the live sales already posted
+  // for the day), so typing never waits on the server.
+  const [rows, existing] = await Promise.all([
+    getAllBalances(admin, departmentId, businessDay),
+    findLiveSales(admin, departmentId, businessDay),
+  ]);
 
   return {
     departmentName: department.name,
-    products: (data ?? []).map((b) => ({
+    products: rows.map((b) => ({
       id: b.product_id,
       code: b.product_code,
       name: b.product_name,
       openingQty: b.opening_qty,
       receivedQty: b.received_qty,
     })),
+    existingSales: Object.fromEntries(existing),
   };
 }
 
